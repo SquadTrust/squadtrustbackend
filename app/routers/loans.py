@@ -1,7 +1,158 @@
-"""Loans router stub — Day 3."""
+"""Loans router.
 
-from fastapi import APIRouter
+Endpoints:
+  GET  /merchants/me/loan-eligibility  — check eligibility based on trust score
+  POST /merchants/me/apply-loan        — apply for working capital
+"""
 
-router = APIRouter(prefix="/loans", tags=["loans"])
+from __future__ import annotations
 
-# Endpoints implemented on Day 3 (Prompt 3.3)
+import logging
+import uuid
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, Header, HTTPException
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db import get_db
+from app.models.loan import Loan, LoanStatus
+from app.models.merchant import Merchant
+from app.schemas.loan import LoanApplyRequest, LoanApplyResponse, LoanEligibilityResponse
+from app.services.trust_score import (
+    TrustScoreResult,
+    _score_to_loan_ceiling,
+    compute_trust_score,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/merchants", tags=["loans"])
+
+
+def _merchant_id_from_header(x_merchant_id: str = Header(...)) -> uuid.UUID:
+    """Extract merchant UUID from X-Merchant-Id header (placeholder auth)."""
+    try:
+        return uuid.UUID(x_merchant_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid X-Merchant-Id header")
+
+
+@router.get(
+    "/me/loan-eligibility",
+    response_model=LoanEligibilityResponse,
+    summary="Check loan eligibility for the current merchant",
+)
+async def get_loan_eligibility(
+    merchant_id: uuid.UUID = Depends(_merchant_id_from_header),
+    db: AsyncSession = Depends(get_db),
+) -> LoanEligibilityResponse:
+    """Compute the merchant's current trust score and return their loan eligibility.
+
+    Interest rate is fixed at 2.5% per month.
+    Tenor recommendation is based on score tier.
+    """
+    score_result: TrustScoreResult = await compute_trust_score(merchant_id, db)
+
+    max_amount = score_result.loan_eligibility_naira
+    eligible = max_amount > 0
+
+    tenor = score_result.recommended_tenor_days
+
+    return LoanEligibilityResponse(
+        trust_score=score_result.total_score,
+        eligible=eligible,
+        max_amount_naira=max_amount,
+        interest_rate_monthly=2.5,
+        recommended_tenor_days=tenor,
+        explanation=score_result.explanation,
+    )
+
+
+@router.post(
+    "/me/apply-loan",
+    response_model=LoanApplyResponse,
+    status_code=201,
+    summary="Apply for a working capital loan",
+)
+async def apply_loan(
+    body: LoanApplyRequest,
+    merchant_id: uuid.UUID = Depends(_merchant_id_from_header),
+    db: AsyncSession = Depends(get_db),
+) -> LoanApplyResponse:
+    """Apply for working capital against the merchant's trust score.
+
+    Validates that the requested amount is within the eligible ceiling,
+    creates a Loan record, and logs the intended transfer.
+
+    Note: For the demo, the actual squad.transfer() call is logged but NOT
+    executed against the sandbox to avoid balance issues. In production this
+    would trigger a real transfer immediately.
+    """
+    # Verify merchant exists
+    merchant_result = await db.execute(
+        select(Merchant).where(Merchant.id == merchant_id)
+    )
+    merchant = merchant_result.scalar_one_or_none()
+    if not merchant:
+        raise HTTPException(status_code=404, detail="Merchant not found")
+
+    # Check eligibility
+    max_amount = _score_to_loan_ceiling(merchant.trust_score)
+    if max_amount == 0:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Trust score {merchant.trust_score} is below the 500pt threshold. "
+                "Complete more successful transactions to unlock working capital."
+            ),
+        )
+
+    if body.amount_naira > max_amount:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Requested amount ₦{body.amount_naira:,} exceeds your current ceiling "
+                f"of ₦{max_amount:,} (score: {merchant.trust_score}/1000)."
+            ),
+        )
+
+    # Validate tenor
+    if body.tenor_days not in (30, 60, 90):
+        raise HTTPException(
+            status_code=422,
+            detail="tenor_days must be 30, 60, or 90.",
+        )
+
+    # Create loan record
+    now = datetime.now(timezone.utc)
+    loan = Loan(
+        merchant_id=merchant_id,
+        amount_naira=body.amount_naira,
+        tenor_days=body.tenor_days,
+        status=LoanStatus.approved,
+        approved_at=now,
+    )
+    db.add(loan)
+    await db.flush()
+
+    # Log intended transfer (not executed against sandbox — see docstring)
+    logger.info(
+        "DEMO LOAN APPROVAL: merchant=%s amount=₦%s tenor=%sd "
+        "gtbank_account=%s — transfer NOT sent in demo mode.",
+        merchant.business_name,
+        f"{body.amount_naira:,}",
+        body.tenor_days,
+        merchant.gtbank_account or "N/A",
+    )
+
+    return LoanApplyResponse(
+        loan_id=loan.id,
+        status=loan.status.value,
+        amount_naira=loan.amount_naira,
+        tenor_days=loan.tenor_days,
+        message=(
+            f"Approved. Funds of ₦{body.amount_naira:,} will arrive in your "
+            "GTBank account within 5 minutes."
+        ),
+    )

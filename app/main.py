@@ -36,6 +36,14 @@ app.include_router(trust.router)
 app.include_router(loans.router)
 app.include_router(webhooks.router)
 
+# Import demo router (late to avoid circular)
+try:
+    from app.routers import demo as demo_module
+    app.include_router(demo_module.router)
+except ImportError:
+    pass  # Demo router is optional
+
+
 
 # ── Health ─────────────────────────────────────────────────────────────────────
 @app.get("/health", response_model=HealthResponse, tags=["meta"])

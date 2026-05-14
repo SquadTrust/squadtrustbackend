@@ -43,3 +43,7 @@ class Merchant(Base):
     trust_score_history: Mapped[list["TrustScoreHistory"]] = relationship(  # noqa: F821
         back_populates="merchant", lazy="select"
     )
+    loans: Mapped[list["Loan"]] = relationship(  # noqa: F821
+        back_populates="merchant", lazy="select"
+    )
+

@@ -71,3 +71,7 @@ class EscrowTransaction(Base):
     chat_logs: Mapped[list["ChatLog"]] = relationship(  # noqa: F821
         back_populates="escrow_transaction", lazy="select"
     )
+    ai_verifications: Mapped[list["AIVerification"]] = relationship(  # noqa: F821
+        back_populates="escrow_transaction", lazy="select"
+    )
+
