@@ -63,6 +63,7 @@ POST /transaction/initiate
 | `payment_channels` | No | string[] | Subset of `card`, `bank_transfer`, `ussd`, `squad` |
 | `is_recurring` | No | bool | Set `true` to tokenize the card for future charges |
 | `metadata` | No | object | Any custom data — returned in webhook |
+| `sub_merchant_id` | No | string | Aggregator use only — sub-merchant's ID |
 
 **Sample request:**
 
@@ -866,6 +867,66 @@ directly on successful payments. Sample payload:
   "currency": "NGN"
 }
 ```
+
+### 9.4 Get All Soft POS Transactions
+
+```
+GET /softpos/transactions
+```
+
+**Query parameters:**
+
+| Parameter | Required | Type | Description |
+|---|---|---|---|
+| `perPage` | Yes | integer | Number of results per page |
+| `page` | Yes | integer | Page number |
+| `date_from` | No | date | Filter start date `YYYY-MM-DD` |
+| `date_to` | No | date | Filter end date `YYYY-MM-DD` |
+| `sort_by` | No | string | Field to sort by (e.g. `"createdAt"`) |
+| `sort_by_dir` | No | string | `"ASC"` or `"DESC"` |
+
+**Response fields:** `id`, `amount`, `status`, `card` (masked PAN), `createdAt`,
+`updatedAt`, `deletedAt`, `merchant_id`, `terminal_id`, `location_id`
+
+**Status codes:** 200 Success · 401 Unauthorized · 404 Merchant not found
+
+### 9.5 Create Terminal
+
+```
+POST /softpos/terminal
+```
+
+**Required fields:**
+
+| Field | Type | Description |
+|---|---|---|
+| `email` | string | Unique email for this terminal |
+| `name` | string | Terminal display name |
+| `phone` | string | 11-digit phone number |
+| `location_id` | integer | Location identifier |
+
+**Status codes:** 200 Success · 401 Unauthorized · 404 Merchant not found
+
+### 9.6 Get All Terminals
+
+```
+GET /softpos/terminals
+```
+
+**Query parameters:**
+
+| Parameter | Required | Type |
+|---|---|---|
+| `page` | Yes | integer |
+| `perPage` | Yes | integer |
+| `location_id` | No | integer |
+| `sort_by` | No | string |
+| `sort_by_dir` | No | string |
+| `date_from` | No | date |
+| `date_to` | No | date |
+| `active` | No | boolean |
+
+**Status codes:** 200 Success · 401 Unauthorized · 404 Merchant not found
 
 ---
 

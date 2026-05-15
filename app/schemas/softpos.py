@@ -44,3 +44,8 @@ class SoftPosListResponse(BaseModel):
     total: int
     page: int
     per_page: int
+
+
+class DeviceRegisterResponse(BaseModel):
+    terminal_id: str
+    merchant_id: str

@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import logging
 import uuid
+from datetime import date, datetime, timezone
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +24,7 @@ from app.db import get_db
 from app.models.merchant import Merchant
 from app.models.softpos_transaction import SoftPosStatus, SoftPosTransaction
 from app.schemas.softpos import (
+    DeviceRegisterResponse,
     SoftPosInitiateRequest,
     SoftPosInitiateResponse,
     SoftPosListResponse,
@@ -241,24 +243,32 @@ async def get_softpos_status(
 async def list_softpos(
     page: int = 1,
     per_page: int = 20,
+    date_from: date | None = Query(None, description="Filter from this date (YYYY-MM-DD, inclusive)"),
     db: AsyncSession = Depends(get_db),
     x_merchant_id: str | None = Header(None),
     x_merchant_phone: str | None = Header(None),
 ) -> SoftPosListResponse:
-    """List all soft POS transactions for this merchant (newest first)."""
+    """List soft POS transactions for this merchant (newest first).
+
+    Optional `date_from` filters to transactions created on or after that date —
+    pass today's date to get today's sales summary.
+    """
     merchant = await _resolve_merchant(db, x_merchant_id, x_merchant_phone)
     offset = (page - 1) * per_page
 
+    base_filter = [SoftPosTransaction.merchant_id == merchant.id]
+    if date_from:
+        start_dt = datetime(date_from.year, date_from.month, date_from.day, tzinfo=timezone.utc)
+        base_filter.append(SoftPosTransaction.created_at >= start_dt)
+
     count_result = await db.execute(
-        select(func.count(SoftPosTransaction.id)).where(
-            SoftPosTransaction.merchant_id == merchant.id
-        )
+        select(func.count(SoftPosTransaction.id)).where(*base_filter)
     )
     total = count_result.scalar_one() or 0
 
     rows_result = await db.execute(
         select(SoftPosTransaction)
-        .where(SoftPosTransaction.merchant_id == merchant.id)
+        .where(*base_filter)
         .order_by(SoftPosTransaction.created_at.desc())
         .offset(offset)
         .limit(per_page)
@@ -278,6 +288,29 @@ async def list_softpos(
     ]
 
     return SoftPosListResponse(items=items, total=total, page=page, per_page=per_page)
+
+
+# ── POST /softpos/register-device ─────────────────────────────────────────────
+
+
+@router.post("/register-device", response_model=DeviceRegisterResponse, status_code=200)
+async def register_device(
+    db: AsyncSession = Depends(get_db),
+    x_merchant_id: str | None = Header(None),
+    x_merchant_phone: str | None = Header(None),
+) -> DeviceRegisterResponse:
+    """Register the merchant's phone as a Soft POS terminal.
+
+    Returns a deterministic terminal_id derived from the merchant UUID.
+    The mobile stores this and passes it with subsequent payments.
+    Calling multiple times for the same merchant always returns the same ID.
+    """
+    merchant = await _resolve_merchant(db, x_merchant_id, x_merchant_phone)
+    terminal_id = f"term_{merchant.id.hex[:16]}"
+    return DeviceRegisterResponse(
+        terminal_id=terminal_id,
+        merchant_id=str(merchant.id),
+    )
 
 
 # ── Internal helpers ───────────────────────────────────────────────────────────

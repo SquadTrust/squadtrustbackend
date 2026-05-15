@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
 from app.models.chat_log import ChatLog, ChatSender
-from app.models.escrow_transaction import EscrowTransaction
+from app.models.escrow_transaction import EscrowStatus, EscrowTransaction
 from app.squad.client import SquadClient
 from app.squad.exceptions import SquadAPIError
 
@@ -137,9 +137,11 @@ async def fund_escrow(
     transaction_ref: str,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """Simulate a Squad Dynamic VA payment for a pending escrow (sandbox only).
+    """Simulate a payment for a pending escrow (sandbox demo only).
 
-    Uses POST /virtual-account/simulate/payment per SQUAD_REFERENCE.md §6.5.
+    If a virtual_account_number is present, calls Squad's simulate endpoint.
+    Otherwise marks the escrow as funded directly — bypasses Squad VA requirement
+    so the demo works even when Dynamic VA creation is blocked by KYC.
     """
     result = await db.execute(
         select(EscrowTransaction).where(
@@ -150,32 +152,45 @@ async def fund_escrow(
     if not escrow:
         raise HTTPException(status_code=404, detail=f"Escrow {transaction_ref} not found")
 
-    if not escrow.virtual_account_number:
+    if escrow.status != EscrowStatus.pending:
         raise HTTPException(
-            status_code=422,
-            detail="This escrow has no virtual_account_number. Create it first via POST /escrow/create.",
+            status_code=409,
+            detail=f"Escrow is already '{escrow.status.value}', not 'pending'.",
         )
 
-    squad = SquadClient()
-    try:
-        response = await squad.simulate_payment(
-            virtual_account_number=escrow.virtual_account_number,
-            amount_kobo=escrow.amount_kobo,
-        )
-        logger.info(
-            "Demo: simulated payment of ₦%.2f to VA %s for escrow %s",
-            escrow.amount_kobo / 100,
-            escrow.virtual_account_number,
-            transaction_ref,
-        )
-        return {
-            "status": "simulated",
-            "virtual_account_number": escrow.virtual_account_number,
-            "amount_naira": escrow.amount_kobo / 100,
-            "squad_response": response,
-        }
-    except SquadAPIError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Squad simulation failed: {exc}",
-        ) from exc
+    # Try Squad simulate if we have a real VA; fall back to direct DB update
+    if escrow.virtual_account_number:
+        squad = SquadClient()
+        try:
+            await squad.simulate_payment(
+                virtual_account_number=escrow.virtual_account_number,
+                amount_kobo=escrow.amount_kobo,
+            )
+            logger.info(
+                "Demo: simulated Squad payment ₦%.2f → VA %s for escrow %s",
+                escrow.amount_kobo / 100,
+                escrow.virtual_account_number,
+                transaction_ref,
+            )
+        except SquadAPIError as exc:
+            logger.warning(
+                "Squad simulate failed (%s) — falling back to direct DB fund for %s",
+                exc,
+                transaction_ref,
+            )
+
+    # Mark funded (webhook would normally do this; demo shortcut)
+    escrow.status = EscrowStatus.funded
+    await db.flush()
+
+    logger.info(
+        "Demo: escrow %s marked as funded (₦%.2f)",
+        transaction_ref,
+        escrow.amount_kobo / 100,
+    )
+
+    return {
+        "status": "funded",
+        "transaction_ref": transaction_ref,
+        "amount_naira": escrow.amount_kobo / 100,
+    }

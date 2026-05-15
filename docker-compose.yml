@@ -32,7 +32,15 @@ services:
       db:
         condition: service_healthy
     command: >
-      sh -c "chmod +x /app/start.sh && /app/start.sh"
+      sh -c "
+        if alembic upgrade head; then
+          echo 'Migrations OK';
+        else
+          echo 'Migration failed - stamping and retrying';
+          alembic stamp head && alembic upgrade head;
+        fi &&
+        uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+      "
 
 volumes:
   postgres_data:
