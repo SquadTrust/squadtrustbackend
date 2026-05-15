@@ -32,7 +32,7 @@ services:
       db:
         condition: service_healthy
     command: >
-      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+      sh -c "chmod +x /app/start.sh && /app/start.sh"
 
 volumes:
   postgres_data:

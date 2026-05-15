@@ -313,6 +313,91 @@ async def confirm_delivery(
     }
 
 
+# ── POST /escrow/{transaction_ref}/buyer-confirm — buyer confirms receipt ──────
+
+
+@router.post("/{transaction_ref}/buyer-confirm", status_code=200)
+async def buyer_confirm(
+    transaction_ref: str,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Buyer confirms they received the item — no merchant auth required.
+
+    Triggers fund release to the merchant exactly like confirm-delivery.
+    Only valid when escrow status is 'funded'.
+    """
+    result = await db.execute(
+        select(EscrowTransaction)
+        .where(EscrowTransaction.transaction_ref == transaction_ref)
+        .options(selectinload(EscrowTransaction.merchant))
+    )
+    escrow = result.scalar_one_or_none()
+    if not escrow:
+        raise HTTPException(status_code=404, detail="Escrow transaction not found")
+
+    if escrow.status != EscrowStatus.funded:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot confirm — current status is '{escrow.status.value}'. Must be 'funded'.",
+        )
+
+    merchant = escrow.merchant
+    if not merchant.gtbank_account:
+        raise HTTPException(
+            status_code=422,
+            detail="Merchant has no bank account configured. Contact the seller.",
+        )
+
+    squad = SquadClient()
+    try:
+        lookup = await squad.lookup_account(
+            bank_code="000013",
+            account_number=merchant.gtbank_account,
+        )
+        account_name = (
+            lookup.get("data", {}).get("account_name", "")
+            or lookup.get("account_name", "")
+        )
+        if not account_name:
+            raise HTTPException(
+                status_code=502,
+                detail="Could not verify merchant bank account. Transfer aborted.",
+            )
+
+        transfer_ref = f"{settings.SQUAD_MERCHANT_ID}_{uuid.uuid4().hex}"
+        await squad.transfer(
+            transaction_ref=transfer_ref,
+            amount_kobo=escrow.amount_kobo,
+            bank_code="000013",
+            account_number=merchant.gtbank_account,
+            account_name=account_name,
+            remark=f"SquadTrust buyer-confirmed release for {transaction_ref}",
+        )
+    except SquadAPIError as exc:
+        logger.error("Squad transfer failed for buyer-confirm %s: %s", transaction_ref, exc)
+        raise HTTPException(
+            status_code=502,
+            detail=f"Fund transfer failed: {exc}",
+        ) from exc
+
+    escrow.status = EscrowStatus.released
+    escrow.released_by = "buyer"
+    escrow.released_at = datetime.now(timezone.utc)
+    escrow.delivery_confirmed_at = datetime.now(timezone.utc)
+    await db.flush()
+
+    background_tasks.add_task(
+        _background_recompute_trust, merchant_id=merchant.id
+    )
+
+    return {
+        "status": "released",
+        "transaction_ref": transaction_ref,
+        "message": f"Delivery confirmed. Funds released to {merchant.business_name}.",
+    }
+
+
 # ── POST /escrow/{transaction_ref}/verify-now — AI trigger ────────────────────
 
 

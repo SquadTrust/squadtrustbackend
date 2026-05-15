@@ -47,6 +47,19 @@ async def create_merchant(
     return MerchantRead.model_validate(merchant)
 
 
+@router.get("/by-phone/{phone}", response_model=MerchantRead)
+async def get_merchant_by_phone(
+    phone: str,
+    db: AsyncSession = Depends(get_db),
+) -> MerchantRead:
+    """Look up a merchant by phone number (used by web and mobile login flows)."""
+    result = await db.execute(select(Merchant).where(Merchant.phone == phone))
+    merchant = result.scalar_one_or_none()
+    if not merchant:
+        raise HTTPException(status_code=404, detail="Merchant not found")
+    return MerchantRead.model_validate(merchant)
+
+
 @router.get("/{merchant_id}", response_model=MerchantRead)
 async def get_merchant(
     merchant_id: uuid.UUID,

@@ -286,7 +286,7 @@ async def compute_trust_score(
         )
     )
     softpos_kobo_30d = softpos_result.scalar_one() or 0
-    softpos_naira_30d = softpos_kobo_30d / 100
+    softpos_naira_30d = float(softpos_kobo_30d) / 100
     softpos_pts = _softpos_points(softpos_naira_30d)
 
     # ── 5. Chat Sentiment (last 20 buyer messages across all escrows) ──────────
