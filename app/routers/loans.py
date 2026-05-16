@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.db import get_db
 from app.models.loan import Loan, LoanStatus
 from app.models.merchant import Merchant
@@ -26,8 +27,11 @@ from app.services.trust_score import (
     _score_to_loan_ceiling,
     compute_trust_score,
 )
+from app.squad.client import SquadClient
+from app.squad.exceptions import SquadAPIError
 
 logger = logging.getLogger(__name__)
+settings = get_settings()
 
 router = APIRouter(prefix="/merchants", tags=["loans"])
 
@@ -174,15 +178,48 @@ async def apply_loan(
     db.add(loan)
     await db.flush()
 
-    # Log intended transfer (not executed against sandbox — see docstring)
-    logger.info(
-        "DEMO LOAN APPROVAL: merchant=%s amount=₦%s tenor=%sd "
-        "gtbank_account=%s — transfer NOT sent in demo mode.",
-        merchant.business_name,
-        f"{body.amount_naira:,}",
-        body.tenor_days,
-        merchant.gtbank_account or "N/A",
-    )
+    # Attempt actual Squad disbursement
+    squad = SquadClient()
+    if merchant.gtbank_account:
+        try:
+            lookup = await squad.lookup_account(
+                bank_code="000013",  # GTBank
+                account_number=merchant.gtbank_account,
+            )
+            account_name = (
+                lookup.get("data", {}).get("account_name", "")
+                or lookup.get("account_name", "")
+            )
+            if account_name:
+                disburse_ref = f"loan_{loan.id.hex[:16]}"
+                await squad.transfer(
+                    transaction_ref=disburse_ref,
+                    amount_kobo=int(body.amount_naira * 100),
+                    bank_code="000013",
+                    account_number=merchant.gtbank_account,
+                    account_name=account_name,
+                    remark=f"SquadTrust loan disbursement - {body.tenor_days} days",
+                )
+                loan.status = LoanStatus.disbursed
+                loan.disbursed_at = now
+                await db.flush()
+                logger.info(
+                    "Loan %s disbursed to %s via Squad transfer",
+                    loan.id,
+                    merchant.business_name,
+                )
+        except Exception as exc:
+            logger.warning(
+                "Squad loan disbursement skipped (%s) — loan approved without transfer", exc
+            )
+    else:
+        logger.info(
+            "DEMO LOAN APPROVAL: merchant=%s amount=₦%s tenor=%sd "
+            "gtbank_account=N/A — no GTBank account on file, transfer skipped.",
+            merchant.business_name,
+            f"{body.amount_naira:,}",
+            body.tenor_days,
+        )
 
     return LoanApplyResponse(
         loan_id=loan.id,
@@ -237,4 +274,75 @@ async def repay_loan(
         "status": "repaid",
         "loan_id": str(loan_id),
         "message": f"Loan of ₦{loan.amount_naira:,} has been repaid. Thank you!",
+    }
+
+
+@router.post(
+    "/me/loans/{loan_id}/repay-link",
+    status_code=200,
+    summary="Generate a Squad payment link for loan repayment",
+)
+async def get_repay_link(
+    loan_id: uuid.UUID,
+    merchant_id: uuid.UUID = Depends(_merchant_id_from_header),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Generate a Squad payment link for loan repayment.
+
+    Returns checkout_url for the merchant to complete repayment via Squad.
+    """
+    loan_result = await db.execute(
+        select(Loan).where(Loan.id == loan_id, Loan.merchant_id == merchant_id)
+    )
+    loan = loan_result.scalar_one_or_none()
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+
+    if loan.status not in (LoanStatus.approved, LoanStatus.disbursed):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Loan is already '{loan.status.value}' — repayment not applicable.",
+        )
+
+    merchant_result = await db.execute(
+        select(Merchant).where(Merchant.id == merchant_id)
+    )
+    merchant = merchant_result.scalar_one_or_none()
+    if not merchant:
+        raise HTTPException(status_code=404, detail="Merchant not found")
+
+    squad = SquadClient()
+    try:
+        pay_response = await squad.initiate_payment(
+            email=f"{merchant_id}@squadtrust.io",
+            amount_kobo=int(loan.amount_naira * 100),
+            transaction_ref=f"repay_{loan.id.hex[:16]}",
+            callback_url=f"{settings.FRONTEND_URL}/loans/repay-callback",
+            customer_name=merchant.business_name,
+        )
+        pay_data = pay_response.get("data", pay_response)
+        checkout_url = (
+            pay_data.get("checkout_url")
+            or pay_data.get("payment_url")
+            or pay_data.get("url")
+            or None
+        )
+    except (SquadAPIError, Exception) as exc:
+        logger.warning("Squad repay-link generation failed for loan %s: %s", loan_id, exc)
+        return {
+            "checkout_url": None,
+            "error": "Payment gateway unavailable — contact support",
+        }
+
+    logger.info(
+        "Repay link generated for loan %s (merchant %s, ₦%s)",
+        loan_id,
+        merchant.business_name,
+        f"{loan.amount_naira:,}",
+    )
+
+    return {
+        "checkout_url": checkout_url,
+        "amount_naira": loan.amount_naira,
+        "loan_id": str(loan_id),
     }

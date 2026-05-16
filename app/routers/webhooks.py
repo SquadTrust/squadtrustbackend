@@ -18,6 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.db import get_db
 from app.models.escrow_transaction import EscrowStatus, EscrowTransaction
+from app.models.softpos_transaction import SoftPosStatus, SoftPosTransaction
+from app.services.trust_score import compute_trust_score
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -141,6 +143,117 @@ async def squad_dynamic_va_webhook(
         logger.info("Unhandled webhook event type: %s", transaction_status)
 
     return {"status": "ok"}
+
+
+@router.post("/squad/softpos", status_code=200)
+async def squad_softpos_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    x_squad_encrypted_body: str | None = Header(None),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Receive Squad payment gateway events for Soft POS transactions.
+
+    Always returns HTTP 200. Squad payment gateway webhook payload:
+    {
+        "transaction_status": "SUCCESS" | "FAILED",
+        "transaction_reference": "spos_...",
+        "amount": 10000,  # in kobo
+        ...
+    }
+    """
+    try:
+        payload = await request.json()
+    except Exception:
+        logger.warning("SoftPOS webhook received non-JSON payload")
+        return {"status": "ignored", "reason": "invalid json"}
+
+    logger.info("Squad SoftPOS webhook received: %s", json.dumps(payload)[:300])
+
+    # Signature verification (configurable strict mode)
+    if settings.WEBHOOK_STRICT_MODE:
+        valid = _verify_squad_signature(payload, x_squad_encrypted_body, settings.SQUAD_SECRET_KEY)
+        if not valid:
+            logger.warning(
+                "SoftPOS webhook signature verification FAILED — rejecting (WEBHOOK_STRICT_MODE=true)"
+            )
+            return {"status": "rejected", "reason": "invalid signature"}
+    else:
+        if x_squad_encrypted_body:
+            valid = _verify_squad_signature(payload, x_squad_encrypted_body, settings.SQUAD_SECRET_KEY)
+            if not valid:
+                logger.warning(
+                    "SoftPOS webhook signature mismatch — processing anyway (WEBHOOK_STRICT_MODE=false)"
+                )
+
+    # Squad may nest payload under a "body" key in some event types
+    body = payload.get("body", payload)
+    transaction_status = (
+        payload.get("transaction_status") or body.get("transaction_status") or ""
+    ).upper()
+
+    transaction_ref = (
+        payload.get("transaction_reference")
+        or payload.get("merchant_reference")
+        or body.get("transaction_reference")
+        or body.get("merchant_reference")
+        or ""
+    )
+
+    if not transaction_ref:
+        logger.warning("SoftPOS webhook missing transaction_reference — ignoring")
+        return {"status": "ignored", "reason": "missing transaction_reference"}
+
+    result = await db.execute(
+        select(SoftPosTransaction).where(
+            SoftPosTransaction.transaction_ref == transaction_ref
+        )
+    )
+    tx = result.scalar_one_or_none()
+    if not tx:
+        logger.warning(
+            "SoftPOS webhook ref %s not found in DB — ignoring", transaction_ref
+        )
+        return {"status": "ignored", "reason": "transaction_ref not found"}
+
+    if transaction_status in ("SUCCESS", "SUCCESSFUL"):
+        if tx.status == SoftPosStatus.pending:
+            tx.status = SoftPosStatus.success
+            await db.flush()
+            logger.info("SoftPOS %s marked success via webhook", transaction_ref)
+            background_tasks.add_task(_background_recompute_trust, tx.merchant_id)
+        else:
+            logger.info(
+                "SoftPOS webhook SUCCESS for %s but status is already '%s' — skipping",
+                transaction_ref,
+                tx.status.value,
+            )
+    elif transaction_status in ("FAILED", "EXPIRED", "ABANDONED"):
+        if tx.status == SoftPosStatus.pending:
+            tx.status = SoftPosStatus.failed
+            await db.flush()
+            logger.info(
+                "SoftPOS %s marked failed (%s) via webhook", transaction_ref, transaction_status
+            )
+
+    else:
+        logger.info("SoftPOS webhook unhandled event type: %s", transaction_status)
+
+    return {"status": "ok"}
+
+
+async def _background_recompute_trust(merchant_id) -> None:
+    """Fire-and-forget trust score recomputation after soft POS success."""
+    from app.db import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as session:
+        try:
+            await compute_trust_score(merchant_id, session)
+            await session.commit()
+        except Exception as exc:
+            logger.error(
+                "Background trust recompute failed for merchant %s: %s", merchant_id, exc
+            )
 
 
 async def _maybe_trigger_ai_verification(escrow_id) -> None:

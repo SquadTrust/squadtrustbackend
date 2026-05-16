@@ -11,12 +11,16 @@ from __future__ import annotations
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
+from app.models.ai_verification import AIVerification
 from app.models.chat_log import ChatLog, ChatSender
 from app.models.escrow_transaction import EscrowStatus, EscrowTransaction
+from app.models.loan import Loan
+from app.models.merchant import Merchant
+from app.models.softpos_transaction import SoftPosStatus, SoftPosTransaction
 from app.squad.client import SquadClient
 from app.squad.exceptions import SquadAPIError
 
@@ -193,4 +197,149 @@ async def fund_escrow(
         "status": "funded",
         "transaction_ref": transaction_ref,
         "amount_naira": escrow.amount_kobo / 100,
+    }
+
+
+@router.get("/state")
+async def get_demo_state(db: AsyncSession = Depends(get_db)) -> dict:
+    """Returns all merchants with their recent transactions for the demo control panel."""
+    merchants_result = await db.execute(
+        select(Merchant).order_by(Merchant.created_at.asc())
+    )
+    merchants = merchants_result.scalars().all()
+
+    output = []
+    for merchant in merchants:
+        # Last 5 escrow transactions
+        escrow_result = await db.execute(
+            select(EscrowTransaction)
+            .where(EscrowTransaction.merchant_id == merchant.id)
+            .order_by(EscrowTransaction.created_at.desc())
+            .limit(5)
+        )
+        escrow_txns = escrow_result.scalars().all()
+
+        # Last 5 softpos transactions
+        spos_result = await db.execute(
+            select(SoftPosTransaction)
+            .where(SoftPosTransaction.merchant_id == merchant.id)
+            .order_by(SoftPosTransaction.created_at.desc())
+            .limit(5)
+        )
+        spos_txns = spos_result.scalars().all()
+
+        output.append(
+            {
+                "id": str(merchant.id),
+                "name": merchant.business_name,
+                "phone": merchant.phone,
+                "trust_score": merchant.trust_score,
+                "escrow_transactions": [
+                    {
+                        "transaction_ref": t.transaction_ref,
+                        "amount_naira": t.amount_kobo / 100,
+                        "status": t.status.value,
+                        "created_at": t.created_at.isoformat(),
+                    }
+                    for t in escrow_txns
+                ],
+                "softpos_transactions": [
+                    {
+                        "transaction_ref": t.transaction_ref,
+                        "amount_naira": t.amount_kobo / 100,
+                        "status": t.status.value,
+                        "created_at": t.created_at.isoformat(),
+                    }
+                    for t in spos_txns
+                ],
+            }
+        )
+
+    return {"merchants": output}
+
+
+@router.post("/reset")
+async def reset_demo(db: AsyncSession = Depends(get_db)) -> dict:
+    """Wipe all escrow transactions, softpos transactions, loans, chat logs, ai_verifications.
+
+    Keeps merchant accounts intact. Resets merchant trust_score to 0.
+    """
+    deleted_counts: dict[str, int] = {}
+
+    # Delete in dependency order to avoid FK violations
+    result = await db.execute(delete(AIVerification))
+    deleted_counts["ai_verifications"] = result.rowcount  # type: ignore[union-attr]
+
+    result = await db.execute(delete(ChatLog))
+    deleted_counts["chat_logs"] = result.rowcount  # type: ignore[union-attr]
+
+    result = await db.execute(delete(EscrowTransaction))
+    deleted_counts["escrow_transactions"] = result.rowcount  # type: ignore[union-attr]
+
+    result = await db.execute(delete(SoftPosTransaction))
+    deleted_counts["softpos_transactions"] = result.rowcount  # type: ignore[union-attr]
+
+    result = await db.execute(delete(Loan))
+    deleted_counts["loans"] = result.rowcount  # type: ignore[union-attr]
+
+    # Reset all merchant trust scores to 0
+    merchants_result = await db.execute(select(Merchant))
+    merchants = merchants_result.scalars().all()
+    for merchant in merchants:
+        merchant.trust_score = 0
+    await db.flush()
+
+    total_deleted = sum(deleted_counts.values())
+
+    logger.info(
+        "Demo reset: deleted %d records across all tables. Counts: %s",
+        total_deleted,
+        deleted_counts,
+    )
+
+    return {
+        "status": "reset",
+        "deleted": deleted_counts,
+        "total_deleted": total_deleted,
+        "merchants_kept": len(merchants),
+    }
+
+
+@router.post("/trigger-softpos/{transaction_ref}")
+async def trigger_softpos_success(
+    transaction_ref: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Mark a pending SoftPOS transaction as successful (demo only)."""
+    result = await db.execute(
+        select(SoftPosTransaction).where(
+            SoftPosTransaction.transaction_ref == transaction_ref
+        )
+    )
+    tx = result.scalar_one_or_none()
+    if not tx:
+        raise HTTPException(
+            status_code=404,
+            detail=f"SoftPOS transaction {transaction_ref} not found",
+        )
+    if tx.status != SoftPosStatus.pending:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Transaction is already '{tx.status.value}' — only pending transactions "
+                "can be force-succeeded."
+            ),
+        )
+
+    tx.status = SoftPosStatus.success
+    await db.flush()
+
+    logger.info("Demo: SoftPOS %s force-set to success", transaction_ref)
+
+    return {
+        "status": "ok",
+        "transaction_ref": transaction_ref,
+        "new_status": tx.status.value,
+        "amount_naira": tx.amount_kobo / 100,
+        "merchant_id": str(tx.merchant_id),
     }
