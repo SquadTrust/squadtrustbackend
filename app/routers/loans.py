@@ -69,6 +69,24 @@ async def get_loan_eligibility(
     )
 
 
+@router.get(
+    "/me/loans",
+    response_model=list[LoanRow],
+    summary="List all loans for the current merchant",
+)
+async def list_loans(
+    merchant_id: uuid.UUID = Depends(_merchant_id_from_header),
+    db: AsyncSession = Depends(get_db),
+) -> list[Loan]:
+    """Return all loans for this merchant, newest first."""
+    result = await db.execute(
+        select(Loan)
+        .where(Loan.merchant_id == merchant_id)
+        .order_by(Loan.created_at.desc())
+    )
+    return result.scalars().all()
+
+
 @router.post(
     "/me/apply-loan",
     response_model=LoanApplyResponse,
@@ -96,6 +114,23 @@ async def apply_loan(
     merchant = merchant_result.scalar_one_or_none()
     if not merchant:
         raise HTTPException(status_code=404, detail="Merchant not found")
+
+    # Block double-borrowing — must repay before applying again
+    active_loan_result = await db.execute(
+        select(Loan).where(
+            Loan.merchant_id == merchant_id,
+            Loan.status.in_([LoanStatus.approved, LoanStatus.disbursed]),
+        )
+    )
+    active_loan = active_loan_result.scalar_one_or_none()
+    if active_loan:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"You already have an active loan of ₦{active_loan.amount_naira:,} "
+                f"({active_loan.status.value}). Repay it before applying again."
+            ),
+        )
 
     # Check eligibility
     max_amount = _score_to_loan_ceiling(merchant.trust_score)
