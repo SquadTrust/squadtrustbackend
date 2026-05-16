@@ -39,6 +39,11 @@ class EscrowPublicView(BaseModel):
     bank_name: str = "Squad/GTBank"
     status: str
     created_at: datetime
+    released_by: Optional[str] = None
+    refund_reason: Optional[str] = None
+    ai_verdict: Optional[str] = None
+    ai_confidence: Optional[float] = None
+    ai_reasoning: Optional[str] = None
 
 
 class EscrowMerchantRow(BaseModel):
@@ -54,6 +59,10 @@ class EscrowMerchantRow(BaseModel):
     virtual_account_number: Optional[str]
     created_at: datetime
     released_at: Optional[datetime]
+    released_by: Optional[str] = None
+    refund_reason: Optional[str] = None
+    ai_verdict: Optional[str] = None
+    ai_confidence: Optional[float] = None
 
 
 class EscrowListResponse(BaseModel):

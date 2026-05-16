@@ -160,11 +160,20 @@ async def get_escrow_public(
     result = await db.execute(
         select(EscrowTransaction)
         .where(EscrowTransaction.transaction_ref == transaction_ref)
-        .options(selectinload(EscrowTransaction.merchant))
+        .options(
+            selectinload(EscrowTransaction.merchant),
+            selectinload(EscrowTransaction.ai_verifications),
+        )
     )
     escrow = result.scalar_one_or_none()
     if not escrow:
         raise HTTPException(status_code=404, detail="Escrow transaction not found")
+
+    latest_ai = (
+        sorted(escrow.ai_verifications, key=lambda a: a.created_at)[-1]
+        if escrow.ai_verifications
+        else None
+    )
 
     return EscrowPublicView(
         transaction_ref=escrow.transaction_ref,
@@ -175,6 +184,11 @@ async def get_escrow_public(
         bank_name="Squad/GTBank",
         status=escrow.status.value,
         created_at=escrow.created_at,
+        released_by=escrow.released_by,
+        refund_reason=escrow.refund_reason,
+        ai_verdict=latest_ai.verdict if latest_ai else None,
+        ai_confidence=latest_ai.confidence if latest_ai else None,
+        ai_reasoning=latest_ai.reasoning if latest_ai else None,
     )
 
 
@@ -201,27 +215,38 @@ async def list_escrows(
     rows_result = await db.execute(
         select(EscrowTransaction)
         .where(EscrowTransaction.merchant_id == merchant_id)
+        .options(selectinload(EscrowTransaction.ai_verifications))
         .order_by(EscrowTransaction.created_at.desc())
         .offset(offset)
         .limit(per_page)
     )
     rows = rows_result.scalars().all()
 
-    items = [
-        EscrowMerchantRow(
-            id=r.id,
-            transaction_ref=r.transaction_ref,
-            amount_kobo=r.amount_kobo,
-            amount_naira=r.amount_kobo / 100,
-            status=r.status.value,
-            product_description=r.product_description,
-            delivery_method=r.delivery_method,
-            virtual_account_number=r.virtual_account_number,
-            created_at=r.created_at,
-            released_at=r.released_at,
+    items = []
+    for r in rows:
+        latest_ai = (
+            sorted(r.ai_verifications, key=lambda a: a.created_at)[-1]
+            if r.ai_verifications
+            else None
         )
-        for r in rows
-    ]
+        items.append(
+            EscrowMerchantRow(
+                id=r.id,
+                transaction_ref=r.transaction_ref,
+                amount_kobo=r.amount_kobo,
+                amount_naira=r.amount_kobo / 100,
+                status=r.status.value,
+                product_description=r.product_description,
+                delivery_method=r.delivery_method,
+                virtual_account_number=r.virtual_account_number,
+                created_at=r.created_at,
+                released_at=r.released_at,
+                released_by=r.released_by,
+                refund_reason=r.refund_reason,
+                ai_verdict=latest_ai.verdict if latest_ai else None,
+                ai_confidence=latest_ai.confidence if latest_ai else None,
+            )
+        )
 
     return EscrowListResponse(items=items, total=total, page=page, per_page=per_page)
 
