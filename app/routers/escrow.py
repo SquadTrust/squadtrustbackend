@@ -261,9 +261,12 @@ async def confirm_delivery(
     merchant_id: uuid.UUID = Depends(_get_merchant_id),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """Merchant manually confirms delivery and triggers fund release.
+    """Merchant confirms delivery — runs AI verification inline, then releases funds.
 
-    This is the fallback path if AI verification is too slow or inconclusive.
+    Flow:
+      1. AI analyses chat + logistics (up to 8 s, verdict stored for the detail screen).
+      2. If AI already auto-released with high confidence, return immediately (no double transfer).
+      3. Otherwise merchant override: release regardless of AI verdict.
     ALWAYS calls squad.lookup_account before squad.transfer per SQUAD_REFERENCE.md.
     """
     result = await db.execute(
@@ -278,20 +281,50 @@ async def confirm_delivery(
     if escrow.merchant_id != merchant_id:
         raise HTTPException(status_code=403, detail="This escrow does not belong to you")
 
-    if escrow.status != EscrowStatus.funded:
+    if escrow.status not in (EscrowStatus.funded, EscrowStatus.needs_review, EscrowStatus.ai_verifying):
         raise HTTPException(
             status_code=409,
-            detail=f"Cannot confirm delivery — current status is '{escrow.status.value}'. Must be 'funded'.",
+            detail=f"Cannot confirm delivery — current status is '{escrow.status.value}'.",
         )
 
     merchant = escrow.merchant
 
-    # Best-effort Squad payout — sandbox may not have payout enabled
+    # 1. Run AI verification inline so the verdict is stored and visible on the detail screen.
+    #    This may auto-release if confidence > 0.75 (sets released_by = "ai").
+    from app.services.ai_verifier import verify_delivery  # avoid circular at module level
+
+    ai_verdict: Optional[str] = None
+    ai_confidence: Optional[float] = None
+    try:
+        ai_result = await verify_delivery(escrow.id, db)
+        ai_verdict = ai_result.verdict
+        ai_confidence = ai_result.confidence
+    except Exception as exc:
+        logger.warning(
+            "AI verification failed during merchant confirm for %s: %s — proceeding with manual release",
+            transaction_ref,
+            exc,
+        )
+
+    # 2. Refresh — AI may have already released the escrow with a Squad transfer.
+    await db.refresh(escrow)
+    if escrow.status == EscrowStatus.released:
+        background_tasks.add_task(_background_recompute_trust, merchant_id=merchant_id)
+        return {
+            "status": "released",
+            "transaction_ref": transaction_ref,
+            "message": f"Funds released to {merchant.business_name} (AI verified).",
+            "ai_verdict": ai_verdict,
+            "ai_confidence": ai_confidence,
+        }
+
+    # 3. Merchant override: release regardless of AI verdict.
+    #    Best-effort Squad payout — sandbox may not have payout enabled.
     squad = SquadClient()
     if merchant.gtbank_account:
         try:
             lookup = await squad.lookup_account(
-                bank_code="000013",  # GTBank 6-digit
+                bank_code="000013",
                 account_number=merchant.gtbank_account,
             )
             account_name = (
@@ -316,22 +349,20 @@ async def confirm_delivery(
                 exc,
             )
 
-    # Always mark released — Squad payout is best-effort in sandbox
     escrow.status = EscrowStatus.released
     escrow.released_by = "merchant"
     escrow.released_at = datetime.now(timezone.utc)
     escrow.delivery_confirmed_at = datetime.now(timezone.utc)
     await db.flush()
 
-    # Recompute trust score in the background
-    background_tasks.add_task(
-        _background_recompute_trust, merchant_id=merchant_id
-    )
+    background_tasks.add_task(_background_recompute_trust, merchant_id=merchant_id)
 
     return {
         "status": "released",
         "transaction_ref": transaction_ref,
         "message": f"Funds released to {merchant.business_name}.",
+        "ai_verdict": ai_verdict,
+        "ai_confidence": ai_confidence,
     }
 
 

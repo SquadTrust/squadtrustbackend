@@ -261,14 +261,8 @@ async def _maybe_trigger_ai_verification(escrow_id) -> None:
 
     Conditions:
     - Status must be funded
-    - At least 2 chat messages
-    - Escrow age > 1 hour
-
-    Per Prompt 3.1 spec.
+    - At least 2 chat messages (so Claude has something to analyse)
     """
-    import uuid
-    from datetime import datetime, timedelta, timezone
-
     from app.db import AsyncSessionLocal
     from app.models.chat_log import ChatLog
     from app.services.ai_verifier import verify_delivery
@@ -282,19 +276,7 @@ async def _maybe_trigger_ai_verification(escrow_id) -> None:
             if not escrow or escrow.status != EscrowStatus.funded:
                 return
 
-            # Check age > 1 hour
-            age_hours = (
-                datetime.now(timezone.utc) - escrow.created_at.replace(tzinfo=timezone.utc)
-            ).total_seconds() / 3600
-            if age_hours < 1.0:
-                logger.info(
-                    "Escrow %s is only %.1fh old — skipping auto AI verification",
-                    escrow.transaction_ref,
-                    age_hours,
-                )
-                return
-
-            # Check 2+ chat messages
+            # Require at least 2 chat messages so AI has context to work with
             chat_count_result = await session.execute(
                 select(ChatLog).where(ChatLog.escrow_transaction_id == escrow_id)
             )
