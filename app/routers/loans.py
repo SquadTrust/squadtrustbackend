@@ -1,8 +1,10 @@
 """Loans router.
 
 Endpoints:
-  GET  /merchants/me/loan-eligibility  — check eligibility based on trust score
-  POST /merchants/me/apply-loan        — apply for working capital
+  GET  /merchants/me/loan-eligibility      — check eligibility based on trust score
+  GET  /merchants/me/loans                 — list all loans
+  POST /merchants/me/apply-loan            — apply for working capital
+  POST /merchants/me/loans/{loan_id}/repay — mark a loan as repaid
 """
 
 from __future__ import annotations
@@ -192,3 +194,47 @@ async def apply_loan(
             "GTBank account within 5 minutes."
         ),
     )
+
+
+@router.post(
+    "/me/loans/{loan_id}/repay",
+    status_code=200,
+    summary="Mark a loan as repaid",
+)
+async def repay_loan(
+    loan_id: uuid.UUID,
+    merchant_id: uuid.UUID = Depends(_merchant_id_from_header),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Mark the loan as repaid.
+
+    In production this would trigger a debit from the merchant's account.
+    For the demo, it directly updates the status to 'repaid'.
+    """
+    result = await db.execute(
+        select(Loan).where(Loan.id == loan_id, Loan.merchant_id == merchant_id)
+    )
+    loan = result.scalar_one_or_none()
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+    if loan.status not in (LoanStatus.approved, LoanStatus.disbursed):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Loan is already '{loan.status.value}' — cannot repay again.",
+        )
+
+    loan.status = LoanStatus.repaid
+    await db.flush()
+
+    logger.info(
+        "Loan %s for merchant %s marked as repaid (₦%s)",
+        loan_id,
+        merchant_id,
+        f"{loan.amount_naira:,}",
+    )
+
+    return {
+        "status": "repaid",
+        "loan_id": str(loan_id),
+        "message": f"Loan of ₦{loan.amount_naira:,} has been repaid. Thank you!",
+    }
