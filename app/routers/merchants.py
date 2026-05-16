@@ -17,7 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
 from app.models.merchant import Merchant
-from app.schemas.merchant import MerchantCreate, MerchantRead
+from app.schemas.merchant import MerchantCreate, MerchantLogin, MerchantRead
+from app.utils.password import hash_password, verify_password
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,7 @@ async def create_merchant(
         business_name=body.business_name,
         phone=body.phone,
         email=body.email,
+        password_hash=hash_password(body.password),
         bvn=body.bvn,
         gtbank_account=body.gtbank_account,
     )
@@ -47,12 +49,27 @@ async def create_merchant(
     return MerchantRead.model_validate(merchant)
 
 
+@router.post("/login", response_model=MerchantRead)
+async def login_merchant(
+    body: MerchantLogin,
+    db: AsyncSession = Depends(get_db),
+) -> MerchantRead:
+    """Authenticate a merchant with phone + password."""
+    result = await db.execute(select(Merchant).where(Merchant.phone == body.phone))
+    merchant = result.scalar_one_or_none()
+    if not merchant or not merchant.password_hash:
+        raise HTTPException(status_code=401, detail="Invalid phone number or password")
+    if not verify_password(body.password, merchant.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid phone number or password")
+    return MerchantRead.model_validate(merchant)
+
+
 @router.get("/by-phone/{phone}", response_model=MerchantRead)
 async def get_merchant_by_phone(
     phone: str,
     db: AsyncSession = Depends(get_db),
 ) -> MerchantRead:
-    """Look up a merchant by phone number (used by web and mobile login flows)."""
+    """Internal lookup by phone — no password check. Used by webhooks and admin."""
     result = await db.execute(select(Merchant).where(Merchant.phone == phone))
     merchant = result.scalar_one_or_none()
     if not merchant:

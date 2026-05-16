@@ -53,6 +53,9 @@ from app.models import (  # noqa: F401 — import all for table creation
     TrustScoreHistory,
 )
 from app.services.trust_score import compute_trust_score
+from app.utils.password import hash_password
+
+DEMO_PASSWORD = "demo1234"
 
 settings = get_settings()
 
@@ -109,6 +112,7 @@ async def create_merchant(
         business_name=business_name,
         phone=phone,
         email=email,
+        password_hash=hash_password(DEMO_PASSWORD),
         gtbank_account=gtbank_account,
         trust_score=0,
         created_at=ago(days=days_old),

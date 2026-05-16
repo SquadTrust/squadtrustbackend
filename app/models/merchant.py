@@ -26,6 +26,7 @@ class Merchant(Base):
     email: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
     bvn: Mapped[str | None] = mapped_column(String(11), nullable=True)
     gtbank_account: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     trust_score: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
