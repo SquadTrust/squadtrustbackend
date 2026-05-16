@@ -182,9 +182,30 @@ async def _do_verify(
 
     # 4. Format chat log ───────────────────────────────────────────────────────
     if chat_logs:
-        chat_formatted = "\n".join(
-            f"[{log.sender.value.upper()}] {log.message}" for log in chat_logs
-        )
+        chat_lines = []
+        for log in chat_logs:
+            msg = log.message
+            if msg.startswith("ENC:"):
+                line = f"[{log.sender.value.upper()}] [E2E Encrypted — content unavailable for AI review]"
+            elif msg.startswith("[ATT:") or "\n[ATT:" in msg:
+                # Extract text before attachment tag
+                text_part = msg.split("\n[ATT:")[0] if "\n[ATT:" in msg else ""
+                # Get mime type from tag
+                try:
+                    att_tag = msg[msg.index("[ATT:"):msg.index("]")]
+                    mime = att_tag.split(":")[1] if ":" in att_tag else "file"
+                except Exception:
+                    mime = "file"
+                if text_part:
+                    line = f"[{log.sender.value.upper()}] {text_part} [Attached: {mime}]"
+                else:
+                    line = f"[{log.sender.value.upper()}] [Attached: {mime}]"
+            elif msg.startswith("[Voice] "):
+                line = f"[{log.sender.value.upper()}] [Voice] {msg[8:]}"
+            else:
+                line = f"[{log.sender.value.upper()}] {msg}"
+            chat_lines.append(line)
+        chat_formatted = "\n".join(chat_lines)
     else:
         chat_formatted = "(No chat messages yet)"
 
@@ -402,7 +423,9 @@ def _rule_based_fallback(
     This is intentionally conservative.
     """
     logi_status = logistics.get("status", "no_data")
-    chat_text = " ".join(log.message.lower() for log in chat_logs)
+    # Filter out encrypted messages before keyword analysis
+    readable_logs = [log for log in chat_logs if not log.message.startswith("ENC:")]
+    chat_text = " ".join(log.message.lower() for log in readable_logs)
 
     DELIVERY_KEYWORDS = {"received", "delivered", "thanks", "thank you", "got it", "arrived"}
     DISPUTE_KEYWORDS = {"refund", "scam", "fraud", "wrong", "not delivered", "never arrived", "cancel"}

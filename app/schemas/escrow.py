@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class EscrowCreate(BaseModel):
@@ -74,8 +74,16 @@ class VerifyNowResponse(BaseModel):
 
 class ChatMessageCreate(BaseModel):
     sender: Literal["buyer", "merchant"]
-    message: str = Field(..., min_length=1, max_length=2000)
+    message: str = Field(default="", max_length=4000)
     is_voice: bool = False
+    attachment_data: Optional[str] = Field(None, description="base64 data URL e.g. data:image/jpeg;base64,...")
+    attachment_filename: Optional[str] = Field(None, max_length=255)
+
+    @model_validator(mode='after')
+    def require_message_or_attachment(self) -> 'ChatMessageCreate':
+        if not self.message.strip() and not self.attachment_data:
+            raise ValueError("Either message or attachment_data is required")
+        return self
 
 
 class ChatMessageOut(BaseModel):
@@ -85,6 +93,10 @@ class ChatMessageOut(BaseModel):
     is_voice: bool
     sentiment_score: Optional[float] = None
     created_at: datetime
+    is_encrypted: bool = False
+    has_attachment: bool = False
+    attachment_filename: Optional[str] = None
+    attachment_data: Optional[str] = None
 
 
 class ChatHistoryResponse(BaseModel):

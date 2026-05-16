@@ -464,6 +464,22 @@ async def send_chat_message(
 
     stored_message = f"[Voice] {body.message}" if body.is_voice else body.message
 
+    # Attach file if provided (and not an encrypted message — encryption bundles the attachment)
+    if body.attachment_data and not body.message.startswith("ENC:"):
+        # Extract mime type from data URL: "data:image/jpeg;base64,..." → "image/jpeg"
+        mime = "application/octet-stream"
+        if body.attachment_data.startswith("data:"):
+            try:
+                mime = body.attachment_data.split(";")[0][5:]  # strip "data:"
+            except Exception:
+                pass
+        filename = body.attachment_filename or "attachment"
+        att_tag = f"[ATT:{mime}:{filename}]{body.attachment_data}"
+        if stored_message:
+            stored_message = f"{stored_message}\n{att_tag}"
+        else:
+            stored_message = att_tag
+
     chat = ChatLog(
         escrow_transaction_id=escrow.id,
         sender=ChatSender(body.sender),
@@ -488,6 +504,10 @@ async def send_chat_message(
         sender=chat.sender.value,
         message=body.message,
         is_voice=body.is_voice,
+        is_encrypted=body.message.startswith("ENC:"),
+        has_attachment=bool(body.attachment_data),
+        attachment_filename=body.attachment_filename,
+        attachment_data=body.attachment_data,
         sentiment_score=chat.sentiment_score,
         created_at=chat.created_at,
     )
@@ -520,14 +540,72 @@ async def get_chat_history(
 
     messages = []
     for log in logs:
-        is_voice = log.message.startswith("[Voice] ")
-        clean_msg = log.message[8:] if is_voice else log.message
+        raw = log.message
+        is_encrypted = raw.startswith("ENC:")
+        has_attachment = False
+        attachment_filename = None
+        attachment_data = None
+        is_voice = raw.startswith("[Voice] ")
+
+        if is_encrypted:
+            # Don't parse — return ciphertext as-is
+            clean_msg = raw
+        elif is_voice:
+            clean_msg = raw[8:]
+            # Check for attachment after voice text
+            if "\n[ATT:" in clean_msg:
+                parts = clean_msg.split("\n[ATT:", 1)
+                clean_msg = parts[0]
+                att_part = parts[1]
+                # att_part = "mime:filename]data"
+                try:
+                    meta, att_data = att_part.split("]", 1)
+                    att_parts = meta.split(":", 1)
+                    attachment_filename = att_parts[1] if len(att_parts) > 1 else "attachment"
+                    attachment_data = att_data
+                    has_attachment = True
+                except Exception:
+                    pass
+        else:
+            # May have attachment
+            if raw.startswith("[ATT:"):
+                # Attachment only (no text)
+                try:
+                    meta_end = raw.index("]")
+                    meta = raw[5:meta_end]  # strip "[ATT:"
+                    att_data = raw[meta_end + 1:]
+                    att_parts = meta.split(":", 1)
+                    attachment_filename = att_parts[1] if len(att_parts) > 1 else "attachment"
+                    attachment_data = att_data
+                    has_attachment = True
+                    clean_msg = ""
+                except Exception:
+                    clean_msg = raw
+            elif "\n[ATT:" in raw:
+                parts = raw.split("\n[ATT:", 1)
+                clean_msg = parts[0]
+                att_part = parts[1]
+                try:
+                    meta, att_data = att_part.split("]", 1)
+                    att_parts = meta.split(":", 1)
+                    attachment_filename = att_parts[1] if len(att_parts) > 1 else "attachment"
+                    attachment_data = att_data
+                    has_attachment = True
+                except Exception:
+                    pass
+            else:
+                clean_msg = raw
+
         messages.append(
             ChatMessageOut(
                 id=log.id,
                 sender=log.sender.value,
                 message=clean_msg,
                 is_voice=is_voice,
+                is_encrypted=is_encrypted,
+                has_attachment=has_attachment,
+                attachment_filename=attachment_filename,
+                attachment_data=attachment_data,
                 sentiment_score=log.sentiment_score,
                 created_at=log.created_at,
             )
