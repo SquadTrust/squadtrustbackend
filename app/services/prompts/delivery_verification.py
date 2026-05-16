@@ -18,6 +18,11 @@ Your analysis must be:
 - Aware of common fraud patterns in Nigerian social commerce (fake tracking,
   pressure messaging, bait-and-switch)
 
+Messages prefixed with [Voice] were transcribed from voice recordings. Infer
+emotional tone, urgency, and distress from word choice, repetition, and
+punctuation — a voice message with "WHERE IS MY ITEM?!" signals high frustration
+even if logistics data looks fine.
+
 Always output valid JSON only — no markdown, no preamble, no explanation
 outside the JSON object.
 """

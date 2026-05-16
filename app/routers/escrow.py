@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timezone
+from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
 from sqlalchemy import func, select
@@ -24,7 +25,11 @@ from app.db import get_db
 from app.models.customer import Customer
 from app.models.escrow_transaction import EscrowStatus, EscrowTransaction
 from app.models.merchant import Merchant
+from app.models.chat_log import ChatLog, ChatSender
 from app.schemas.escrow import (
+    ChatHistoryResponse,
+    ChatMessageCreate,
+    ChatMessageOut,
     EscrowCreate,
     EscrowCreateResponse,
     EscrowListResponse,
@@ -420,6 +425,117 @@ async def verify_now(
     )
 
 
+# ── POST /escrow/{transaction_ref}/chat — send message ─────────────────────────
+
+
+@router.post("/{transaction_ref}/chat", response_model=ChatMessageOut, status_code=201)
+async def send_chat_message(
+    transaction_ref: str,
+    body: ChatMessageCreate,
+    background_tasks: BackgroundTasks,
+    x_merchant_id: Optional[str] = Header(None),
+    db: AsyncSession = Depends(get_db),
+) -> ChatMessageOut:
+    """Send a chat message for an escrow transaction.
+
+    - Buyer: no auth required (URL possession is the token)
+    - Merchant: must provide X-Merchant-Id header matching the escrow owner
+    - Voice: is_voice=True stores message with [Voice] prefix for AI tone analysis
+    - Auto-triggers AI verification when funded + ≥2 buyer messages exist
+    """
+    result = await db.execute(
+        select(EscrowTransaction).where(
+            EscrowTransaction.transaction_ref == transaction_ref
+        )
+    )
+    escrow = result.scalar_one_or_none()
+    if not escrow:
+        raise HTTPException(status_code=404, detail="Escrow transaction not found")
+
+    if body.sender == "merchant":
+        if not x_merchant_id:
+            raise HTTPException(status_code=403, detail="X-Merchant-Id header required for merchant messages")
+        try:
+            mid = uuid.UUID(x_merchant_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid X-Merchant-Id")
+        if mid != escrow.merchant_id:
+            raise HTTPException(status_code=403, detail="This escrow does not belong to you")
+
+    stored_message = f"[Voice] {body.message}" if body.is_voice else body.message
+
+    chat = ChatLog(
+        escrow_transaction_id=escrow.id,
+        sender=ChatSender(body.sender),
+        message=stored_message,
+    )
+    db.add(chat)
+    await db.flush()
+
+    # Auto-trigger AI after a buyer message if escrow is funded and ≥2 messages exist
+    if escrow.status == EscrowStatus.funded and body.sender == "buyer":
+        count_result = await db.execute(
+            select(func.count(ChatLog.id)).where(
+                ChatLog.escrow_transaction_id == escrow.id
+            )
+        )
+        msg_count = count_result.scalar_one() or 0
+        if msg_count >= 2:
+            background_tasks.add_task(_background_ai_verify, escrow_id=escrow.id)
+
+    return ChatMessageOut(
+        id=chat.id,
+        sender=chat.sender.value,
+        message=body.message,
+        is_voice=body.is_voice,
+        sentiment_score=chat.sentiment_score,
+        created_at=chat.created_at,
+    )
+
+
+# ── GET /escrow/{transaction_ref}/chat — get history ──────────────────────────
+
+
+@router.get("/{transaction_ref}/chat", response_model=ChatHistoryResponse)
+async def get_chat_history(
+    transaction_ref: str,
+    db: AsyncSession = Depends(get_db),
+) -> ChatHistoryResponse:
+    """Get chat history for an escrow transaction. Public, no auth required."""
+    result = await db.execute(
+        select(EscrowTransaction).where(
+            EscrowTransaction.transaction_ref == transaction_ref
+        )
+    )
+    escrow = result.scalar_one_or_none()
+    if not escrow:
+        raise HTTPException(status_code=404, detail="Escrow transaction not found")
+
+    logs_result = await db.execute(
+        select(ChatLog)
+        .where(ChatLog.escrow_transaction_id == escrow.id)
+        .order_by(ChatLog.created_at.asc())
+    )
+    logs = logs_result.scalars().all()
+
+    messages = []
+    for log in logs:
+        is_voice = log.message.startswith("[Voice] ")
+        clean_msg = log.message[8:] if is_voice else log.message
+        messages.append(
+            ChatMessageOut(
+                id=log.id,
+                sender=log.sender.value,
+                message=clean_msg,
+                is_voice=is_voice,
+                sentiment_score=log.sentiment_score,
+                created_at=log.created_at,
+            )
+        )
+
+    return ChatHistoryResponse(messages=messages, total=len(messages))
+
+
 # ── Internal helpers ───────────────────────────────────────────────────────────
 
 
@@ -433,3 +549,16 @@ async def _background_recompute_trust(merchant_id: uuid.UUID) -> None:
             await session.commit()
         except Exception as exc:
             logger.error("Background trust recompute failed for merchant %s: %s", merchant_id, exc)
+
+
+async def _background_ai_verify(escrow_id: uuid.UUID) -> None:
+    """Fire-and-forget AI delivery verification triggered after chat activity."""
+    from app.db import AsyncSessionLocal
+    from app.services.ai_verifier import verify_delivery
+
+    async with AsyncSessionLocal() as session:
+        try:
+            await verify_delivery(escrow_id, session)
+            await session.commit()
+        except Exception as exc:
+            logger.error("Background AI verify failed for escrow %s: %s", escrow_id, exc)

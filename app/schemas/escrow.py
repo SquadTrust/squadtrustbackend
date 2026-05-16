@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -70,3 +70,23 @@ class VerifyNowResponse(BaseModel):
     red_flags: list[str]
     signals_used: dict
     buyer_sentiment_score: float
+
+
+class ChatMessageCreate(BaseModel):
+    sender: Literal["buyer", "merchant"]
+    message: str = Field(..., min_length=1, max_length=2000)
+    is_voice: bool = False
+
+
+class ChatMessageOut(BaseModel):
+    id: uuid.UUID
+    sender: str
+    message: str
+    is_voice: bool
+    sentiment_score: Optional[float] = None
+    created_at: datetime
+
+
+class ChatHistoryResponse(BaseModel):
+    messages: list[ChatMessageOut]
+    total: int
