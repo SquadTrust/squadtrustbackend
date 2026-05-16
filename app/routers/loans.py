@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_db
 from app.models.loan import Loan, LoanStatus
 from app.models.merchant import Merchant
-from app.schemas.loan import LoanApplyRequest, LoanApplyResponse, LoanEligibilityResponse
+from app.schemas.loan import LoanApplyRequest, LoanApplyResponse, LoanEligibilityResponse, LoanRow
 from app.services.trust_score import (
     TrustScoreResult,
     _score_to_loan_ceiling,
@@ -35,7 +35,8 @@ def _merchant_id_from_header(x_merchant_id: str = Header(...)) -> uuid.UUID:
     try:
         return uuid.UUID(x_merchant_id)
     except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid X-Merchant-Id header")
+        raise HTTPException(
+            status_code=400, detail="Invalid X-Merchant-Id header")
 
 
 @router.get(
